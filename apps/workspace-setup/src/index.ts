@@ -315,6 +315,25 @@ async function startLink(
   await s.browser.createLink(
     await sha256Url(state),ctx.sessionHash,Math.min(started.expiresAt,now+LINK_MS)
   );
+  // A cross-origin redirect after a same-origin form submission can be
+  // blocked by browsers that apply CSP form-action to the redirect chain.
+  // Render a normal top-level link instead for reconnect; no script, no
+  // relaxed form-action policy, and no OAuth data in referrer headers.
+  if (reconnect) {
+    if (url.origin !== "https://accounts.google.com" ||
+        url.pathname !== "/o/oauth2/v2/auth") {
+      throw new OperationError("SETUP_STATE_INVALID");
+    }
+    const headers = new Headers();
+    headers.append("Set-Cookie", cookie(LINK_COOKIE,state,600));
+    return reply('<!doctype html><html lang="en"><head><meta charset="utf-8">'+
+      '<meta name="viewport" content="width=device-width,initial-scale=1">'+
+      '<title>Reconnect Google Workspace</title></head><body><main>'+
+      '<h1>Continue to Google</h1>'+
+      '<p>Your existing connection will be kept until Google verifies the new authorization.</p>'+
+      '<p><a rel="noreferrer" href="'+htmlEscape(url.toString())+'">Continue to Google authorization</a></p>'+
+      '<p><a href="/setup">Cancel and return to setup</a></p></main></body></html>',200,headers);
+  }
   return redirect(url.toString(),[cookie(LINK_COOKIE,state,600)]);
 }
 async function finishLink(

@@ -392,8 +392,18 @@ test("owner can reconnect after unavailable revocation, preserving credentials u
   assert.equal((await app.fetch(jar.post("/setup/google/reconnect","invalid"),env)).status,403);
   assert.equal((await app.fetch(jar.post("/setup/google/reconnect",csrf,[SCRIPT]),env)).status,403);
   const cancelled=jar.learn(await app.fetch(jar.post("/setup/google/reconnect",csrf),env));
-  assert.equal(cancelled.status,303);
-  let auth=new URL(cancelled.headers.get("Location"));
+  assert.equal(cancelled.status,200);
+  assert.equal(cancelled.headers.get("Referrer-Policy"),"no-referrer");
+  assert.match(cancelled.headers.get("Content-Security-Policy"),/form-action 'self'/);
+  function continuation(html) {
+    const link=html.match(/href="([^"]+)">Continue to Google authorization<\/a>/);
+    assert(link,"Missing explicit Google link");
+    const url=new URL(link[1].replace(/&#(\d+);/g,(_,n)=>String.fromCharCode(Number(n))));
+    assert.equal(url.origin,"https://accounts.google.com");
+    assert.equal(url.pathname,"/o/oauth2/v2/auth");
+    return url;
+  }
+  let auth=continuation(await cancelled.text());
   assert.deepEqual(new Set(auth.searchParams.get("scope").split(" ")),new Set([SCOPE,"openid","email"]));
   let state=auth.searchParams.get("state");
   assert.deepEqual(await f.vault.load("default"),old);
@@ -401,7 +411,8 @@ test("owner can reconnect after unavailable revocation, preserving credentials u
   assert.equal(cancel.headers.get("Location"),ORIGIN+"/setup?status=cancelled");
   assert.deepEqual(await f.vault.load("default"),old);
   const start=jar.learn(await app.fetch(jar.post("/setup/google/reconnect",csrf),env));
-  auth=new URL(start.headers.get("Location")); state=auth.searchParams.get("state");
+  assert.equal(start.status,200);
+  auth=continuation(await start.text()); state=auth.searchParams.get("state");
   const done=jar.learn(await app.fetch(jar.request("/oauth/google/callback?state="+state+"&code=workspace-code"),env));
   assert.equal(done.headers.get("Location"),ORIGIN+"/setup?status=connected");
   const fresh=await f.vault.load("default");
