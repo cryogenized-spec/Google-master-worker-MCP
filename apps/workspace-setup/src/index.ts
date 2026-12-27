@@ -246,6 +246,10 @@ function documentPage(connected:boolean, csrf:string, status:string, grantedCoun
     status === "disconnected" ? "Stored connection disconnected and revoked." : "";
   const connect = connected ? (
     '<p>Google Workspace vault: <strong>Connected</strong> ('+grantedCount+' granted scopes)</p>'+
+    '<p>This status means credentials are stored, not that Google has accepted them recently.</p>'+
+    '<form method="post" action="/setup/google/reconnect"><input type="hidden" name="csrf" value="'+htmlEscape(csrf)+'">'+
+    '<button type="submit">Reconnect Google Workspace</button></form>'+
+    '<p>Reconnect requests fresh Google consent for the existing granted scopes. The current vault record is replaced only after verification.</p>'+
     '<form method="post" action="/setup/disconnect"><input type="hidden" name="csrf" value="'+htmlEscape(csrf)+'">'+
     '<button type="submit">Revoke Google grant and disconnect</button></form>'
   ):(
@@ -292,24 +296,44 @@ async function startLink(
   req: Request, s: SetupServices, now: number
 ): Promise<Response> {
   const {ctx,form} = await formAuthenticated(req,s,now);
-  if ([...form.keys()].some(key => key !== "csrf" && key !== "scope")) {
+  const reconnect = new URL(req.url).pathname === "/setup/google/reconnect";
+  if ([...form.keys()].some(key => key !== "csrf" && (reconnect || key !== "scope"))) {
     throw new OperationError("SETUP_FORM_INVALID");
   }
   const scopes = form.getAll("scope");
-  if (!scopes.length || scopes.length > WORKSPACE_SCOPES.length ||
+  if (!reconnect && (!scopes.length || scopes.length > WORKSPACE_SCOPES.length ||
       new Set(scopes).size !== scopes.length ||
-      scopes.some(value => !ALLOWED_SCOPES.has(value))) {
+      scopes.some(value => !ALLOWED_SCOPES.has(value)))) {
     throw new OperationError("SETUP_SCOPES_REJECTED");
   }
-  const started = await s.broker.begin({
-    authenticated:true, accountId:"default",clientId:"owner_browser"
-  },scopes);
+  const principal = { authenticated:true as const, accountId:"default",clientId:"owner_browser" };
+  const started = reconnect ? await s.broker.beginReconnect(principal) :
+    await s.broker.begin(principal,scopes);
   const url = new URL(started.authorizationUrl);
   const state = url.searchParams.get("state");
   if (!state) throw new OperationError("SETUP_STATE_INVALID");
   await s.browser.createLink(
     await sha256Url(state),ctx.sessionHash,Math.min(started.expiresAt,now+LINK_MS)
   );
+  // A cross-origin redirect after a same-origin form submission can be
+  // blocked by browsers that apply CSP form-action to the redirect chain.
+  // Render a normal top-level link instead for reconnect; no script, no
+  // relaxed form-action policy, and no OAuth data in referrer headers.
+  if (reconnect) {
+    if (url.origin !== "https://accounts.google.com" ||
+        url.pathname !== "/o/oauth2/v2/auth") {
+      throw new OperationError("SETUP_STATE_INVALID");
+    }
+    const headers = new Headers();
+    headers.append("Set-Cookie", cookie(LINK_COOKIE,state,600));
+    return reply('<!doctype html><html lang="en"><head><meta charset="utf-8">'+
+      '<meta name="viewport" content="width=device-width,initial-scale=1">'+
+      '<title>Reconnect Google Workspace</title></head><body><main>'+
+      '<h1>Continue to Google</h1>'+
+      '<p>Your existing connection will be kept until Google verifies the new authorization.</p>'+
+      '<p><a rel="noreferrer" href="'+htmlEscape(url.toString())+'">Continue to Google authorization</a></p>'+
+      '<p><a href="/setup">Cancel and return to setup</a></p></main></body></html>',200,headers);
+  }
   return redirect(url.toString(),[cookie(LINK_COOKIE,state,600)]);
 }
 async function finishLink(
@@ -353,7 +377,7 @@ export function createSetupApp(
         // Rate-limit entrypoints BEFORE creating state, exchanging OAuth codes,
         // reading a browser session or calling Google. Deny on limiter errors.
         const guardedPaths = new Set([
-          "/setup/login", "/google/callback", "/setup/google/connect",
+          "/setup/login", "/google/callback", "/setup/google/connect", "/setup/google/reconnect",
           "/oauth/google/callback", "/setup/disconnect", "/setup/logout"
         ]);
         if (guardedPaths.has(pathname)) {
@@ -383,7 +407,7 @@ export function createSetupApp(
           return reply(documentPage(connected,ctx.csrfRaw,status,grantedCount),200,
             new Headers({"Referrer-Policy":"same-origin"}));
         }
-        if (pathname==="/setup/google/connect" && request.method==="POST") {
+        if ((pathname==="/setup/google/connect" || pathname==="/setup/google/reconnect") && request.method==="POST") {
           return await startLink(request,s,now);
         }
         if (pathname==="/oauth/google/callback" && request.method==="GET") {

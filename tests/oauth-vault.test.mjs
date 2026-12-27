@@ -382,3 +382,43 @@ test("Workspace OAuth refuses unrelated provider scope escalation, userinfo outa
   assert.throws(() => new GoogleOAuthBroker(f.store,{...config,allowedSubject:"wrong@email.com"}),
     /GOOGLE_OAUTH_NOT_CONFIGURED/);
 });
+
+test("reconnect requires owner setup, verifies identity, stores only verified grant and guards stale vault revisions", async t=>{
+  const f=fixture(); t.after(f.close);
+  const owner={...principal,clientId:"owner_browser"};
+  let subject=config.allowedSubject, reject=false, access="FAKE_INITIAL_ACCESS_TOKEN";
+  const broker=new GoogleOAuthBroker(f.store,config,async url=>{
+    if(url===identityUrl) return identityReply(subject);
+    return reject ? new Response(null,{status:400}) : tokenReply(access);
+  });
+  const stateOf=started=>new URL(started.authorizationUrl).searchParams.get("state");
+  await broker.complete(stateOf(await broker.begin(principal,[requested])),"initial");
+  const old=await f.store.load("default");
+  await assert.rejects(broker.beginReconnect(principal),/CLIENT_UNAUTHORIZED/);
+  await assert.rejects(broker.begin(owner,[requested]),/GOOGLE_ACCOUNT_ALREADY_CONNECTED/);
+  reject=true;
+  await assert.rejects(broker.complete(stateOf(await broker.beginReconnect(owner)),"rejected"),/GOOGLE_OAUTH_TOKEN_REJECTED/);
+  assert.deepEqual(await f.store.load("default"),old);
+  reject=false; subject="111111111111111111111";
+  await assert.rejects(broker.complete(stateOf(await broker.beginReconnect(owner)),"wrong-subject"));
+  assert.deepEqual(await f.store.load("default"),old);
+  subject=config.allowedSubject; access="FAKE_REPLACEMENT_ACCESS_TOKEN";
+  const stale=stateOf(await broker.beginReconnect(owner));
+  const next=stateOf(await broker.beginReconnect(owner));
+  await broker.complete(next,"new");
+  const fresh=await f.store.load("default");
+  assert.equal(fresh.version,old.version+1);
+  assert.equal((await broker.get("default","owner_browser")).accessToken,access);
+  await assert.rejects(broker.complete(stale,"stale"),/GOOGLE_RECONNECT_CONFLICT/);
+  assert.deepEqual(await f.store.load("default"),fresh);
+  // Delete/recreate resets the version; a pending reconnect still cannot overwrite it.
+  await f.store.disconnect("default");
+  await broker.complete(stateOf(await broker.begin(principal,[requested])),"first-recreate");
+  const aba=stateOf(await broker.beginReconnect(owner));
+  await f.store.disconnect("default");
+  await broker.complete(stateOf(await broker.begin(principal,[requested])),"second-recreate");
+  const replacement=await f.store.load("default");
+  assert.equal(replacement.version,1);
+  await assert.rejects(broker.complete(aba,"stale-aba"),/GOOGLE_RECONNECT_CONFLICT/);
+  assert.deepEqual(await f.store.load("default"),replacement);
+});

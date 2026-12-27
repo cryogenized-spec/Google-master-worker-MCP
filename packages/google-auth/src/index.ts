@@ -39,6 +39,7 @@ interface TokenEnvelope {
 }
 interface PendingVerifier {
   readonly verifier: string;
+  readonly reconnect?: { readonly version: number; readonly ciphertextHash: string };
 }
 interface TokenResult {
   readonly accessToken: string;
@@ -195,10 +196,31 @@ export class GoogleOAuthBroker {
       // Incremental authorization and verified Google subject are later milestones.
       throw new OperationError("GOOGLE_ACCOUNT_ALREADY_CONNECTED");
     }
+    return this.start(principal, scopes);
+  }
+
+  /** Only the separately authenticated owner setup flow may reconnect.
+   * Keep the currently granted scope set and bind consent to this vault revision.
+   */
+  async beginReconnect(principal: Principal): Promise<OAuthStart> {
+    validatePrincipal(principal);
+    if (principal.clientId !== "owner_browser") {
+      throw new OperationError("CLIENT_UNAUTHORIZED");
+    }
+    const current = await this.store.load(principal.accountId);
+    if (!current) throw new OperationError("GOOGLE_SESSION_NOT_CONFIGURED");
+    return this.start(principal, parseScopes(current.scopes_json), {
+      version: current.version, ciphertextHash: await sha256Url(current.tokens_enc)
+    });
+  }
+
+  private async start(
+    principal: Principal, scopes: string[], reconnect?: PendingVerifier["reconnect"]
+  ): Promise<OAuthStart> {
     const state = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
     const verifier = encodeBase64Url(crypto.getRandomValues(new Uint8Array(48)));
     const stateHash = await sha256Url(state);
-    const ciphertext = await seal(await this.key, "pending:" + stateHash, { verifier });
+    const ciphertext = await seal(await this.key, "pending:" + stateHash, { verifier, ...(reconnect ? { reconnect } : {}) });
     const expiresAt = this.now() + STATE_LIFETIME_MS;
     await this.store.createPending({
       state_hash: stateHash, account_id: principal.accountId,
@@ -233,13 +255,18 @@ export class GoogleOAuthBroker {
     const pending = await this.store.consumePending(stateHash, this.now());
     if (!pending) throw new OperationError("GOOGLE_OAUTH_STATE_EXPIRED_OR_USED");
 
-    const { verifier } = await unseal<PendingVerifier>(
+    const { verifier, reconnect } = await unseal<PendingVerifier>(
       await this.key, "pending:" + stateHash, pending.verifier_enc
     );
     const scopes = parseScopes(pending.scopes_json);
     if (!verifier || !/^[A-Za-z0-9_-]{43,128}$/.test(verifier)) {
       throw new OperationError("GOOGLE_OAUTH_STATE_INVALID");
     }
+    if (reconnect && (
+        pending.client_id !== "owner_browser" ||
+        !Number.isSafeInteger(reconnect.version) || reconnect.version < 1 ||
+        !/^[A-Za-z0-9_-]{43}$/.test(reconnect.ciphertextHash)
+    )) throw new OperationError("GOOGLE_OAUTH_STATE_INVALID");
     const form = new URLSearchParams({
       grant_type: "authorization_code",
       code,
@@ -280,12 +307,22 @@ export class GoogleOAuthBroker {
     const encrypted = await seal(await this.key, "connection:" + pending.account_id, {
       accessToken: result.accessToken, refreshToken: result.refreshToken, expiresAt
     } satisfies TokenEnvelope);
-    await this.store.connectNew({
+    const data = {
       account_id: pending.account_id,
       tokens_enc: encrypted,
       scopes_json: JSON.stringify(granted),
       access_expires_at: expiresAt
-    }, this.now());
+    };
+    if (reconnect) {
+      const current = await this.store.load(pending.account_id);
+      if (!current || current.version !== reconnect.version ||
+          await sha256Url(current.tokens_enc) !== reconnect.ciphertextHash ||
+          !await this.store.replaceIfUnchanged(data, current, this.now())) {
+        throw new OperationError("GOOGLE_RECONNECT_CONFLICT");
+      }
+    } else {
+      await this.store.connectNew(data, this.now());
+    }
     return { accountId: pending.account_id, connected: true, scopes: granted, expiresAt };
   }
 

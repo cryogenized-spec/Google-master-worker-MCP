@@ -112,6 +112,7 @@ function googleMock(overrides={}) {
     }
     if(url==="https://oauth2.googleapis.com/revoke"){
       calls.revoke++;
+      if (overrides.revokeUnavailable) throw Error("synthetic upstream unavailable");
       const params=new URLSearchParams(options.body);
       assert.equal(params.get("token"),"TEST_WORKSPACE_REFRESH_TOKEN");
       return new Response(null,{status:overrides.revokeStatus??200});
@@ -372,4 +373,52 @@ test("setup requires limiter binding and fails closed if the binding errors",asy
   assert.equal(result.status,503);
   assert(!(await result.text()).includes("PROVIDER_INTERNAL_SECRET"));
   assert.equal(f.sqlite.prepare("SELECT count(*) AS n FROM google_owner_login_pending").get().n,0);
+});
+
+test("owner can reconnect after unavailable revocation, preserving credentials until verified consent", async t=>{
+  const f=fixture(); t.after(f.close);
+  const mock=googleMock({revokeUnavailable:true});
+  const app=createSetupApp({googleFetch:mock.fetchImpl});
+  const env=environment(f.DB), jar=new BrowserJar();
+  await login(app,env,jar);
+  await connect(app,env,jar);
+  const old=await f.vault.load("default");
+  const html=await (await app.fetch(jar.request("/setup"),env)).text();
+  assert.match(html,/Reconnect Google Workspace/);
+  const csrf=csrfFrom(html);
+  const failed=await app.fetch(jar.post("/setup/disconnect",csrf),env);
+  assert.match(await failed.text(),/GOOGLE_REVOCATION_UNAVAILABLE/);
+  assert.deepEqual(await f.vault.load("default"),old);
+  assert.equal((await app.fetch(jar.post("/setup/google/reconnect","invalid"),env)).status,403);
+  assert.equal((await app.fetch(jar.post("/setup/google/reconnect",csrf,[SCRIPT]),env)).status,403);
+  const cancelled=jar.learn(await app.fetch(jar.post("/setup/google/reconnect",csrf),env));
+  assert.equal(cancelled.status,200);
+  assert.equal(cancelled.headers.get("Referrer-Policy"),"no-referrer");
+  assert.match(cancelled.headers.get("Content-Security-Policy"),/form-action 'self'/);
+  function continuation(html) {
+    const link=html.match(/href="([^"]+)">Continue to Google authorization<\/a>/);
+    assert(link,"Missing explicit Google link");
+    const url=new URL(link[1].replace(/&#(\d+);/g,(_,n)=>String.fromCharCode(Number(n))));
+    assert.equal(url.origin,"https://accounts.google.com");
+    assert.equal(url.pathname,"/o/oauth2/v2/auth");
+    return url;
+  }
+  let auth=continuation(await cancelled.text());
+  assert.deepEqual(new Set(auth.searchParams.get("scope").split(" ")),new Set([SCOPE,"openid","email"]));
+  let state=auth.searchParams.get("state");
+  assert.deepEqual(await f.vault.load("default"),old);
+  const cancel=jar.learn(await app.fetch(jar.request("/oauth/google/callback?state="+state+"&error=access_denied"),env));
+  assert.equal(cancel.headers.get("Location"),ORIGIN+"/setup?status=cancelled");
+  assert.deepEqual(await f.vault.load("default"),old);
+  const start=jar.learn(await app.fetch(jar.post("/setup/google/reconnect",csrf),env));
+  assert.equal(start.status,200);
+  auth=continuation(await start.text()); state=auth.searchParams.get("state");
+  const done=jar.learn(await app.fetch(jar.request("/oauth/google/callback?state="+state+"&code=workspace-code"),env));
+  assert.equal(done.headers.get("Location"),ORIGIN+"/setup?status=connected");
+  const fresh=await f.vault.load("default");
+  assert.equal(fresh.version,old.version+1);
+  assert.notEqual(fresh.tokens_enc,old.tokens_enc);
+  assert.deepEqual(JSON.parse(fresh.scopes_json),[SCOPE]);
+  assert.equal(mock.calls.revoke,1,"Reconnect must not revoke again");
+  assert.equal((await app.fetch(jar.request("/oauth/google/callback?state="+state+"&code=workspace-code"),env)).status,403);
 });
