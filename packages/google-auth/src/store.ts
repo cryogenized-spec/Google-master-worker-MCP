@@ -69,6 +69,20 @@ export class GoogleOAuthStore {
     return Boolean(updated);
   }
 
+  /** Match the exact previous encrypted record as well as its version.
+   * A disconnect/recreate can reset the version counter, so version alone is insufficient.
+   */
+  async replaceIfUnchanged(
+    data: Omit<StoredConnection, "version">, previous: StoredConnection, now: number
+  ): Promise<boolean> {
+    if (data.account_id !== previous.account_id) return false;
+    const changed = await this.db.prepare(
+      "UPDATE google_oauth_connections SET tokens_enc=?,scopes_json=?,access_expires_at=?,version=version+1,updated_at=? WHERE account_id=? AND version=? AND tokens_enc=? RETURNING version"
+    ).bind(data.tokens_enc, data.scopes_json, data.access_expires_at, now,
+      previous.account_id, previous.version, previous.tokens_enc).first<{ version: number }>();
+    return Boolean(changed);
+  }
+
   /** Prevent a stale revocation request from deleting a newer connection. */
   async disconnectIfVersion(accountId: string, version: number): Promise<boolean> {
     const removed = await this.db.prepare(
